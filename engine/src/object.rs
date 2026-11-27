@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::containers::{Callable, Dictionary};
 use crate::math::{Color, RID, Rect2, Transform2D, Transform3D, Vector2, Vector3};
+use crate::rendering::{Mesh, StandardMaterial3D};
 
 static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -125,6 +126,7 @@ pub enum NodeType {
     Node,
     Node2D,
     Node3D,
+    MeshInstance3D,
     Control,
 }
 
@@ -143,6 +145,7 @@ pub struct Node {
     parent: Option<RID>,
     children: Vec<Node>,
     transform: NodeTransform,
+    mesh_instance: Option<MeshInstanceData>,
     ready_callback: Option<Callable<(), ()>>,
     process_callback: Option<Callable<f32, ()>>,
     process_enabled: bool,
@@ -165,6 +168,7 @@ impl Node {
             parent: None,
             children: Vec::new(),
             transform,
+            mesh_instance: None,
             ready_callback: None,
             process_callback: None,
             process_enabled: true,
@@ -245,6 +249,9 @@ impl Node {
         self.object.get_meta(key)
     }
     pub fn node_type(&self) -> NodeType {
+        if self.mesh_instance.is_some() {
+            return NodeType::MeshInstance3D;
+        }
         match self.transform {
             NodeTransform::None => NodeType::Node,
             NodeTransform::TwoD(_) => NodeType::Node2D,
@@ -281,6 +288,11 @@ impl Node {
         } else {
             false
         }
+    }
+    pub(crate) fn mesh_instance(&self) -> Option<(&Mesh, StandardMaterial3D)> {
+        self.mesh_instance
+            .as_ref()
+            .map(|instance| (instance.mesh.as_ref(), instance.material))
     }
     pub fn control_rect(&self) -> Option<Rect2> {
         if let NodeTransform::Control(rect) = self.transform {
@@ -325,6 +337,58 @@ impl Node {
         for child in &mut self.children {
             child.set_tree_ready(ready);
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MeshInstanceData {
+    mesh: Arc<Mesh>,
+    material: StandardMaterial3D,
+}
+
+pub struct MeshInstance3D(Node);
+impl MeshInstance3D {
+    pub fn new(name: impl Into<String>, mesh: Arc<Mesh>) -> Self {
+        Self::with_material(name, mesh, StandardMaterial3D::default())
+    }
+    pub fn with_material(
+        name: impl Into<String>,
+        mesh: Arc<Mesh>,
+        material: StandardMaterial3D,
+    ) -> Self {
+        let mut node = Node::with_transform(
+            name,
+            NodeTransform::ThreeD(Transform3D::IDENTITY),
+            "MeshInstance3D",
+        );
+        node.mesh_instance = Some(MeshInstanceData { mesh, material });
+        Self(node)
+    }
+    pub fn set_mesh(&mut self, mesh: Arc<Mesh>) {
+        self.0.mesh_instance.as_mut().unwrap().mesh = mesh;
+    }
+    pub fn mesh(&self) -> &Arc<Mesh> {
+        &self.0.mesh_instance.as_ref().unwrap().mesh
+    }
+    pub fn set_material(&mut self, material: StandardMaterial3D) {
+        self.0.mesh_instance.as_mut().unwrap().material = material;
+    }
+    pub fn material(&self) -> StandardMaterial3D {
+        self.0.mesh_instance.as_ref().unwrap().material
+    }
+    pub fn base(&self) -> &Node {
+        &self.0
+    }
+    pub fn base_mut(&mut self) -> &mut Node {
+        &mut self.0
+    }
+    pub fn into_node(self) -> Node {
+        self.0
+    }
+}
+impl From<MeshInstance3D> for Node {
+    fn from(node: MeshInstance3D) -> Self {
+        node.0
     }
 }
 
