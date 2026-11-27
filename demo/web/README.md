@@ -9,6 +9,8 @@ The native SDL2 executable remains available with `cargo run -p demo`. To build 
 
 The build script generates `demo/web/pkg/demo.js` and `demo/web/pkg/demo_bg.wasm`; these are build outputs and are intentionally not tracked. If the editor reports that `demo.js` cannot be resolved, run the build script first.
 
+GitHub Pages deployment is configured by `.github/workflows/deploy-pages.yml`. Pushes to the repository's default branch build the WebAssembly app and publish `demo/web`; in the repository settings, set Pages' build and deployment source to **GitHub Actions**. The workflow can also be started manually from the Actions tab, using the default branch.
+
 The page uses the software RGB332 renderer and displays its framebuffer on a canvas. Click to capture the pointer; Escape releases it. WASD, Space, E, V, F3, R, T/G, and 1–3 have the same gameplay and debug meanings as in the native demo.
 
 The scene now includes a camera-responsive gradient sky with sun and clouds, a marked road, procedural ground texture detail, and low-poly trees placed around the world. The F3 overlay reports the active ground, texture, road, and tree counts.
