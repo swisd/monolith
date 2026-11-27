@@ -1,0 +1,29 @@
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+engine = { path = "../engine" }
+renderer = { path = "../renderer" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "pnm"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sdl2 = { version = "0.38.0", features = ["bundled"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "CanvasRenderingContext2d",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "ImageData",
+    "KeyboardEvent",
+    "MouseEvent",
+    "Window",
+    "console",
+] }
