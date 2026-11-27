@@ -11,9 +11,9 @@ The build script generates `demo/web/pkg/demo.js` and `demo/web/pkg/demo_bg.wasm
 
 GitHub Pages deployment is configured by `.github/workflows/deploy-pages.yml`. Pushes to the repository's default branch build the WebAssembly app and publish `demo/web`; in the repository settings, set Pages' build and deployment source to **GitHub Actions**. The workflow can also be started manually from the Actions tab, using the default branch.
 
-The page uses the software RGB332 renderer and displays its framebuffer on a canvas. Click to capture the pointer; Escape releases it. WASD, Space, E, V, F3, R, T/G, and 1–3 have the same gameplay and debug meanings as in the native demo.
+The software renderer defaults to RGB332 and displays its framebuffer on a canvas. Press C to cycle RGB332, RGB565, and RGB888 color modes. Click to capture the pointer; Escape releases it. WASD, Space, E, V, F3, R, T/G, and 1–3 have the same gameplay and debug meanings as in the native demo. E enters or exits the nearby car, or collects a nearby trail cache; R resets collected caches.
 
-The scene now includes a camera-responsive gradient sky with sun and clouds, a marked road, procedural ground texture detail, and low-poly trees placed around the world. The F3 overlay reports the active ground, texture, road, and tree counts.
+The scene includes a camera-responsive gradient sky with sun and clouds, a marked road, rolling elevated hills with terrain-aware movement, procedural ground texture, low-poly trees, collidable boulders, a pond, and collectible trail-cache gems. The F3 overlay reports the active terrain, water, and cache counts.
 
 The software renderer uses scanline triangle filling, a camera-projected sky gradient, and ambient-plus-directional lighting for world surfaces. Ground, texture, and tree draw distances are limited to keep per-frame geometry work bounded.
 

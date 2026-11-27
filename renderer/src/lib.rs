@@ -1,29 +1,61 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Rgb332(u8);
+pub struct Rgb332(u32);
 
 impl Rgb332 {
     pub const BLACK: Self = Self(0);
-    pub const WHITE: Self = Self(u8::MAX);
+    pub const WHITE: Self = Self(0xFFFFFF);
 
     pub const fn from_packed(value: u8) -> Self {
-        Self(value)
+        let red = (value >> 5) & 0b111;
+        let green = (value >> 2) & 0b111;
+        let blue = value & 0b11;
+        Self::from_rgb888((
+            red as u32 * 255 / 7,
+            green as u32 * 255 / 7,
+            blue as u32 * 85,
+        ))
     }
 
     pub const fn packed(self) -> u8 {
-        self.0
+        let (red, green, blue) = self.to_rgb888();
+        ((red >> 5) << 5) | ((green >> 5) << 2) | (blue >> 6)
+    }
+
+    pub const fn from_rgb888((red, green, blue): (u32, u32, u32)) -> Self {
+        let red = if red > 255 { 255 } else { red };
+        let green = if green > 255 { 255 } else { green };
+        let blue = if blue > 255 { 255 } else { blue };
+        Self((red << 16) | (green << 8) | blue)
     }
 
     pub const fn to_rgb888(self) -> (u8, u8, u8) {
-        let red = (self.0 >> 5) & 0b111;
-        let green = (self.0 >> 2) & 0b111;
-        let blue = self.0 & 0b11;
+        ((self.0 >> 16) as u8, (self.0 >> 8) as u8, self.0 as u8)
+    }
+}
 
-        (
-            (red as u16 * 255 / 7) as u8,
-            (green as u16 * 255 / 7) as u8,
-            (blue as u16 * 85) as u8,
-        )
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorMode {
+    #[default]
+    Rgb332,
+    Rgb565,
+    Rgb888,
+}
+
+impl ColorMode {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Rgb332 => Self::Rgb565,
+            Self::Rgb565 => Self::Rgb888,
+            Self::Rgb888 => Self::Rgb332,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rgb332 => "RGB332",
+            Self::Rgb565 => "RGB565",
+            Self::Rgb888 => "RGB888",
+        }
     }
 }
 
@@ -47,7 +79,7 @@ impl Texture {
         let pixels = pixels
             .chunks_exact(3)
             .map(|pixel| {
-                rgb_to_rgb332((
+                Rgb332::from_rgb888((
                     u32::from(pixel[0]),
                     u32::from(pixel[1]),
                     u32::from(pixel[2]),
@@ -93,11 +125,27 @@ impl Texture {
 pub type ProjectedTexturedVertex = ((i32, i32), f32, (f32, f32));
 
 pub const fn rgb_to_rgb332((red, green, blue): (u32, u32, u32)) -> Rgb332 {
+    rgb_to_color((red, green, blue), ColorMode::Rgb332)
+}
+
+pub const fn rgb_to_color((red, green, blue): (u32, u32, u32), mode: ColorMode) -> Rgb332 {
     let red = if red > 255 { 255 } else { red } as u8;
     let green = if green > 255 { 255 } else { green } as u8;
     let blue = if blue > 255 { 255 } else { blue } as u8;
 
-    Rgb332(((red >> 5) << 5) | ((green >> 5) << 2) | (blue >> 6))
+    match mode {
+        ColorMode::Rgb332 => Rgb332::from_rgb888((
+            (red >> 5) as u32 * 255 / 7,
+            (green >> 5) as u32 * 255 / 7,
+            (blue >> 6) as u32 * 85,
+        )),
+        ColorMode::Rgb565 => Rgb332::from_rgb888((
+            (red >> 3) as u32 * 255 / 31,
+            (green >> 2) as u32 * 255 / 63,
+            (blue >> 3) as u32 * 255 / 31,
+        )),
+        ColorMode::Rgb888 => Rgb332::from_rgb888((red as u32, green as u32, blue as u32)),
+    }
 }
 
 pub struct Framebuffer {
@@ -105,6 +153,7 @@ pub struct Framebuffer {
     height: usize,
     pixels: Vec<Rgb332>,
     depth_buffer: Vec<f32>,
+    color_mode: ColorMode,
 }
 
 impl Framebuffer {
@@ -118,7 +167,27 @@ impl Framebuffer {
             height,
             pixels: vec![Rgb332::BLACK; pixel_count],
             depth_buffer: vec![0.0; pixel_count],
+            color_mode: ColorMode::default(),
         }
+    }
+
+    pub const fn color_mode(&self) -> ColorMode {
+        self.color_mode
+    }
+
+    pub fn set_color_mode(&mut self, color_mode: ColorMode) {
+        if self.color_mode == color_mode {
+            return;
+        }
+
+        for pixel in &mut self.pixels {
+            let (red, green, blue) = pixel.to_rgb888();
+            *pixel = rgb_to_color(
+                (u32::from(red), u32::from(green), u32::from(blue)),
+                color_mode,
+            );
+        }
+        self.color_mode = color_mode;
     }
 
     pub const fn width(&self) -> usize {
@@ -134,7 +203,7 @@ impl Framebuffer {
             return false;
         };
 
-        self.pixels[index] = rgb_to_rgb332(rgb);
+        self.pixels[index] = rgb_to_color(rgb, self.color_mode);
         true
     }
 
@@ -149,7 +218,7 @@ impl Framebuffer {
         let dy = -(y1 - y0).abs();
         let step_y = if y0 < y1 { 1 } else { -1 };
         let mut error = dx + dy;
-        let color = rgb_to_rgb332(rgb);
+        let color = rgb_to_color(rgb, self.color_mode);
 
         loop {
             let index = y0 as usize * self.width + x0 as usize;
@@ -240,7 +309,7 @@ impl Framebuffer {
             edge(a, b, first_point),
         ];
         let positive_area = area > 0;
-        let color = rgb_to_rgb332(rgb);
+        let color = rgb_to_color(rgb, self.color_mode);
         for y in min_y..=max_y {
             if let Some((start_x, end_x)) = triangle_span(
                 row_edges,
@@ -370,7 +439,7 @@ impl Framebuffer {
         } else {
             [true; 3]
         };
-        let color = rgb_to_rgb332(rgb);
+        let color = rgb_to_color(rgb, self.color_mode);
         for y in min_y..=max_y {
             if let Some((start_x, end_x)) = triangle_span(
                 row_edges,
@@ -403,11 +472,14 @@ impl Framebuffer {
                                         + 127)
                                         / 255
                                 };
-                                self.pixels[index] = rgb_to_rgb332((
-                                    blend(rgb.0, background_red),
-                                    blend(rgb.1, background_green),
-                                    blend(rgb.2, background_blue),
-                                ));
+                                self.pixels[index] = rgb_to_color(
+                                    (
+                                        blend(rgb.0, background_red),
+                                        blend(rgb.1, background_green),
+                                        blend(rgb.2, background_blue),
+                                    ),
+                                    self.color_mode,
+                                );
                             } else {
                                 self.depth_buffer[index] = depth;
                                 self.pixels[index] = color;
@@ -547,11 +619,14 @@ impl Framebuffer {
                         if depth > self.depth_buffer[index] {
                             let sampled = texture
                                 .sample(u_over_depth / inverse_depth, v_over_depth / inverse_depth);
-                            self.pixels[index] = rgb_to_rgb332((
-                                sampled.0 * tint.0 / 255,
-                                sampled.1 * tint.1 / 255,
-                                sampled.2 * tint.2 / 255,
-                            ));
+                            self.pixels[index] = rgb_to_color(
+                                (
+                                    sampled.0 * tint.0 / 255,
+                                    sampled.1 * tint.1 / 255,
+                                    sampled.2 * tint.2 / 255,
+                                ),
+                                self.color_mode,
+                            );
                             self.depth_buffer[index] = depth;
                         }
                     }
@@ -595,7 +670,7 @@ impl Framebuffer {
         let bottom = (i128::from(top_left.1) + size as i128)
             .max(0)
             .min(self.height as i128) as usize;
-        let color = rgb_to_rgb332(rgb);
+        let color = rgb_to_color(rgb, self.color_mode);
 
         for y in top..bottom {
             let row_start = y * self.width;
@@ -604,7 +679,7 @@ impl Framebuffer {
     }
 
     pub fn clear(&mut self, rgb: (u32, u32, u32)) {
-        self.pixels.fill(rgb_to_rgb332(rgb));
+        self.pixels.fill(rgb_to_color(rgb, self.color_mode));
         self.depth_buffer.fill(0.0);
     }
 
@@ -614,7 +689,7 @@ impl Framebuffer {
         }
 
         let row_start = y * self.width;
-        self.pixels[row_start..row_start + self.width].fill(rgb_to_rgb332(rgb));
+        self.pixels[row_start..row_start + self.width].fill(rgb_to_color(rgb, self.color_mode));
     }
 
     pub fn get_pixel(&self, x: usize, y: usize) -> Option<Rgb332> {
@@ -1088,7 +1163,10 @@ fn triangle_span(
 
 #[cfg(test)]
 mod tests {
-    use super::{Camera2D, Camera3D, Framebuffer, Rgb332, Texture, Vec3, rgb_to_rgb332};
+    use super::{
+        Camera2D, Camera3D, ColorMode, Framebuffer, Rgb332, Texture, Vec3, rgb_to_color,
+        rgb_to_rgb332,
+    };
 
     #[test]
     fn rgb_conversion_packs_channels_into_rgb332() {
@@ -1112,9 +1190,31 @@ mod tests {
     }
 
     #[test]
+    fn color_modes_quantize_channels_at_the_selected_depth() {
+        let rgb = (123, 177, 231);
+
+        assert_eq!(
+            rgb_to_color(rgb, ColorMode::Rgb332).to_rgb888(),
+            (109, 182, 255)
+        );
+        assert_eq!(
+            rgb_to_color(rgb, ColorMode::Rgb565).to_rgb888(),
+            (123, 178, 230)
+        );
+        assert_eq!(
+            rgb_to_color(rgb, ColorMode::Rgb888).to_rgb888(),
+            (123, 177, 231)
+        );
+        assert_eq!(ColorMode::Rgb332.next(), ColorMode::Rgb565);
+        assert_eq!(ColorMode::Rgb565.next(), ColorMode::Rgb888);
+        assert_eq!(ColorMode::Rgb888.next(), ColorMode::Rgb332);
+    }
+
+    #[test]
     fn framebuffer_draws_and_reads_rgb_pixels() {
         let mut framebuffer = Framebuffer::new(2, 2);
 
+        assert_eq!(framebuffer.color_mode(), ColorMode::Rgb332);
         assert!(framebuffer.draw_pixel(1, 0, (255, 0, 0)));
         assert_eq!(
             framebuffer.get_pixel(1, 0),
@@ -1123,6 +1223,14 @@ mod tests {
         assert_eq!(framebuffer.get_pixel(0, 0), Some(Rgb332::BLACK));
         assert_eq!(framebuffer.pixels().len(), 4);
         assert_eq!((framebuffer.width(), framebuffer.height()), (2, 2));
+        framebuffer.set_color_mode(ColorMode::Rgb565);
+        assert!(framebuffer.draw_pixel(0, 1, (123, 177, 231)));
+
+        assert_eq!(framebuffer.color_mode(), ColorMode::Rgb565);
+        assert_eq!(
+            framebuffer.get_pixel(0, 1).unwrap().to_rgb888(),
+            (123, 178, 230)
+        );
     }
 
     #[test]
@@ -1308,6 +1416,26 @@ mod tests {
         assert_eq!(
             framebuffer.get_pixel(0, 0),
             Some(rgb_to_rgb332((255, 0, 0)))
+        );
+    }
+
+    #[test]
+    fn rgb888_texture_samples_keep_full_color_precision() {
+        let texture = Texture::from_rgb8(1, 1, &[123, 177, 231]).unwrap();
+        let mut framebuffer = Framebuffer::new(5, 5);
+        framebuffer.set_color_mode(ColorMode::Rgb888);
+
+        framebuffer.draw_textured_triangle_with_depth(
+            ((0, 0), 2.0, (0.0, 0.0)),
+            ((4, 0), 2.0, (0.0, 0.0)),
+            ((0, 4), 2.0, (0.0, 0.0)),
+            &texture,
+            (255, 255, 255),
+        );
+
+        assert_eq!(
+            framebuffer.get_pixel(0, 0).unwrap().to_rgb888(),
+            (123, 177, 231)
         );
     }
 

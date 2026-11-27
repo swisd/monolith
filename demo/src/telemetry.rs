@@ -60,6 +60,10 @@ pub(crate) fn build_debug_lines(
             "TEX {} TREE {}",
             scene_stats.texture_patches, scene_stats.trees
         ),
+        format!(
+            "ROCK {} WATER {} CACHE {}",
+            scene_stats.boulders, scene_stats.ponds, scene_stats.trail_caches
+        ),
         format!("ROAD {}", scene_stats.road_segments),
         format!(
             "ACT {:.2},{:.2},{:.2}",
@@ -115,6 +119,9 @@ mod tests {
                 texture_patches: 12,
                 road_segments: 8,
                 trees: 3,
+                boulders: 4,
+                ponds: 1,
+                trail_caches: 3,
             },
             1200,
         );
@@ -125,6 +132,11 @@ mod tests {
         assert!(demo_lines.iter().any(|line| line == "DEMO"));
         assert!(demo_lines.iter().any(|line| line == "TILE 2"));
         assert!(demo_lines.iter().any(|line| line == "TEX 12 TREE 3"));
+        assert!(
+            demo_lines
+                .iter()
+                .any(|line| line == "ROCK 4 WATER 1 CACHE 3")
+        );
         assert!(demo_lines.iter().any(|line| line == "ROAD 8"));
         assert!(
             demo_lines

@@ -2,19 +2,20 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use engine::{CollisionBox, DebugOverlay, Engine, NotificationCenter, PhysicsBody, PhysicsWorld};
+use engine::{DebugOverlay, Engine, NotificationCenter, PhysicsBody, PhysicsWorld};
 use renderer::Vec3;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, KeyboardEvent, MouseEvent};
 
 use crate::gameplay::{
-    CAMERA_MOUSE_SENSITIVITY, GRAVITY, GROUND_HEIGHT, PLAYER_EYE_HEIGHT, PLAYER_HALF_HEIGHT,
-    VEHICLE_EYE_HEIGHT, VehicleState, adjust_mouse_sensitivity, new_player_body, new_vehicle_body,
-    process_camera_input, process_mouse_input, toggle_vehicle, update_follow_camera,
+    CAMERA_MOUSE_SENSITIVITY, GROUND_HEIGHT, InteractionResult, PLAYER_EYE_HEIGHT,
+    PLAYER_HALF_HEIGHT, TrailCacheState, VEHICLE_EYE_HEIGHT, VehicleState,
+    adjust_mouse_sensitivity, interact_with_world, new_physics_world, new_player_body,
+    new_vehicle_body, process_camera_input, process_mouse_input, update_follow_camera,
     update_vehicle,
 };
-use crate::scene::{SCENE_BACKGROUND_COLOR, draw_crosshair, draw_scene};
+use crate::scene::{SCENE_BACKGROUND_COLOR, draw_crosshair, draw_scene_with_caches};
 use crate::telemetry::build_debug_lines;
 
 struct WebDemo {
@@ -26,6 +27,7 @@ struct WebDemo {
     vehicle_body: PhysicsBody,
     vehicle: VehicleState,
     in_vehicle: bool,
+    trail_caches: TrailCacheState,
     third_person_view: bool,
     mouse_sensitivity: f32,
     mouse_captured: bool,
@@ -59,15 +61,11 @@ pub fn start() -> Result<(), JsValue> {
 
     let (width, height) = crate::RESOLUTIONS[1];
     let mut engine = Engine::new(width, height);
-    let mut physics_world = PhysicsWorld::new(GROUND_HEIGHT, GRAVITY);
-    physics_world.add_collision_box(CollisionBox::new(
-        Vec3::new(-1.0, -1.0, 3.0),
-        Vec3::new(1.0, 1.0, 5.0),
-    ));
+    let physics_world = new_physics_world();
     let player = new_player_body(Vec3::new(2.5, GROUND_HEIGHT + PLAYER_HALF_HEIGHT, 0.0));
     let vehicle_body = new_vehicle_body();
     let mut notifications = NotificationCenter::new();
-    notifications.info("DEMO READY - F3 FOR DEBUG");
+    notifications.info("WASD MOVE, SPACE JUMP, E INTERACT, C COLOR MODE");
     if let Some(error) = crate::scene::race_car_model_error() {
         notifications.error(format!("RACE CAR MODEL FAILED: {error}"));
     }
@@ -83,6 +81,7 @@ pub fn start() -> Result<(), JsValue> {
         vehicle_body,
         vehicle: VehicleState::default(),
         in_vehicle: false,
+        trail_caches: TrailCacheState::default(),
         third_person_view: true,
         mouse_sensitivity: CAMERA_MOUSE_SENSITIVITY,
         mouse_captured: false,
@@ -261,20 +260,28 @@ fn render_frame(demo: &mut WebDemo, timestamp_ms: f64) {
             "FIRST-PERSON VIEW"
         });
     }
+    if just_pressed.contains("KeyC") {
+        let color_mode = demo.engine.color_mode().next();
+        demo.engine.set_color_mode(color_mode);
+        demo.notifications
+            .info(format!("COLOR MODE: {}", color_mode.label()));
+    }
     if just_pressed.contains("KeyE") {
-        if toggle_vehicle(
+        match interact_with_world(
             &mut demo.in_vehicle,
             &mut demo.player,
             &demo.vehicle_body,
             &mut demo.vehicle,
+            &mut demo.trail_caches,
         ) {
-            demo.notifications.info(if demo.in_vehicle {
-                "ENTERED VEHICLE"
-            } else {
-                "LEFT VEHICLE"
-            });
-        } else {
-            demo.notifications.warning("MOVE CLOSER TO THE VEHICLE");
+            InteractionResult::EnteredVehicle => demo.notifications.info("ENTERED VEHICLE"),
+            InteractionResult::ExitedVehicle => demo.notifications.info("LEFT VEHICLE"),
+            InteractionResult::CollectedTrailCache { collected, total } => demo
+                .notifications
+                .info(format!("TRAIL CACHE FOUND {collected}/{total}")),
+            InteractionResult::NothingNearby => demo
+                .notifications
+                .warning("NOTHING NEARBY TO INTERACT WITH"),
         }
     }
     if just_pressed.contains("KeyR") {
@@ -284,6 +291,7 @@ fn render_frame(demo: &mut WebDemo, timestamp_ms: f64) {
         demo.vehicle_body = new_vehicle_body();
         demo.vehicle = VehicleState::default();
         demo.in_vehicle = false;
+        demo.trail_caches = TrailCacheState::default();
         demo.notifications.info("SCENE RESET");
     }
     demo.notifications.update(delta_seconds);
@@ -327,17 +335,20 @@ fn render_frame(demo: &mut WebDemo, timestamp_ms: f64) {
         eye_height,
     );
 
-    let scene_stats = draw_scene(
+    let scene_stats = draw_scene_with_caches(
         &mut demo.engine,
         &demo.player,
         &demo.vehicle_body,
         demo.vehicle.heading,
+        demo.vehicle.pitch,
+        demo.vehicle.roll,
         demo.third_person_view,
         demo.in_vehicle,
+        &demo.trail_caches,
     );
     draw_crosshair(&mut demo.engine);
     if demo.debug_overlay.is_enabled() {
-        let background = renderer::rgb_to_rgb332(SCENE_BACKGROUND_COLOR);
+        let background = renderer::rgb_to_color(SCENE_BACKGROUND_COLOR, demo.engine.color_mode());
         let visible_pixels = demo
             .engine
             .framebuffer()

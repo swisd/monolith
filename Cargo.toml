@@ -1,5 +1,4 @@
 [workspace]
-name = "monolith"
 members = ["renderer", "engine", "demo"]
 resolver = "3"
 

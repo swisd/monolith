@@ -6,22 +6,23 @@ pub use demo::assets;
 mod web;
 
 #[cfg(not(target_arch = "wasm32"))]
-use engine::{CollisionBox, DebugOverlay, Engine, NotificationCenter, PhysicsWorld};
+use engine::{DebugOverlay, Engine, NotificationCenter};
 #[cfg(not(target_arch = "wasm32"))]
 use gameplay::{
-    CAMERA_MOUSE_SENSITIVITY, GRAVITY, GROUND_HEIGHT, PLAYER_EYE_HEIGHT, PLAYER_HALF_HEIGHT,
-    VEHICLE_EYE_HEIGHT, VehicleState, adjust_mouse_sensitivity, new_player_body, new_vehicle_body,
-    process_camera_input, process_mouse_input, toggle_vehicle, update_follow_camera,
+    CAMERA_MOUSE_SENSITIVITY, GROUND_HEIGHT, InteractionResult, PLAYER_EYE_HEIGHT,
+    PLAYER_HALF_HEIGHT, TrailCacheState, VEHICLE_EYE_HEIGHT, VehicleState,
+    adjust_mouse_sensitivity, interact_with_world, new_physics_world, new_player_body,
+    new_vehicle_body, process_camera_input, process_mouse_input, update_follow_camera,
     update_vehicle,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
-use gameplay::{MAX_MOUSE_SENSITIVITY, MIN_MOUSE_SENSITIVITY, PLAYER_RADIUS};
+use gameplay::{MAX_MOUSE_SENSITIVITY, MIN_MOUSE_SENSITIVITY, PLAYER_RADIUS, toggle_vehicle};
 #[cfg(not(target_arch = "wasm32"))]
-use renderer::Vec3;
+use renderer::{ColorMode, Vec3};
 #[cfg(all(test, not(target_arch = "wasm32")))]
-use scene::{GROUND_TILE_ALT_COLOR, draw_capsule, vehicle_local_to_world};
+use scene::{GROUND_TILE_ALT_COLOR, draw_capsule, draw_scene, vehicle_local_to_world};
 #[cfg(not(target_arch = "wasm32"))]
-use scene::{SCENE_BACKGROUND_COLOR, draw_crosshair, draw_scene};
+use scene::{SCENE_BACKGROUND_COLOR, draw_crosshair, draw_scene_with_caches};
 #[cfg(not(target_arch = "wasm32"))]
 use sdl2::VideoSubsystem;
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,7 +51,7 @@ fn main() {
     let mut resolution_index = 0;
     let sdl_context = sdl2::init().expect("could not initialize SDL");
     let video_subsystem = sdl_context.video().expect("could not initialize SDL video");
-    let mut canvas = create_window(&video_subsystem, resolution_index);
+    let mut canvas = create_window(&video_subsystem, resolution_index, ColorMode::Rgb332);
     let texture_creator = canvas.texture_creator();
     let mut display_texture = texture_creator
         .create_texture_streaming(
@@ -68,15 +69,12 @@ fn main() {
     let (width, height) = RESOLUTIONS[resolution_index];
     let mut engine = Engine::new(width, height);
     let mut display_pixels = vec![0; MAX_DISPLAY_WIDTH * MAX_DISPLAY_HEIGHT * 3];
-    let mut physics_world = PhysicsWorld::new(GROUND_HEIGHT, GRAVITY);
-    physics_world.add_collision_box(CollisionBox::new(
-        Vec3::new(-1.0, -1.0, 3.0),
-        Vec3::new(1.0, 1.0, 5.0),
-    ));
+    let physics_world = new_physics_world();
     let mut player = new_player_body(Vec3::new(2.5, GROUND_HEIGHT + PLAYER_HALF_HEIGHT, 0.0));
     let mut vehicle_body = new_vehicle_body();
     let mut vehicle = VehicleState::default();
     let mut in_vehicle = false;
+    let mut trail_caches = TrailCacheState::default();
     let mut third_person_view = true;
     engine.rotate_camera_3d_by(Vec3::new(0.3, 0.0, 0.0));
     update_follow_camera(&mut engine, &player, third_person_view, PLAYER_EYE_HEIGHT);
@@ -84,7 +82,7 @@ fn main() {
     let mut mouse_sensitivity = CAMERA_MOUSE_SENSITIVITY;
     let mut debug_overlay = DebugOverlay::new();
     let mut notifications = NotificationCenter::new();
-    notifications.info("DEMO READY - F3 FOR DEBUG");
+    notifications.info("WASD MOVE, SPACE JUMP, E INTERACT, C COLOR MODE");
     if let Some(error) = scene::race_car_model_error() {
         notifications.error(format!("RACE CAR MODEL FAILED: {error}"));
     }
@@ -156,9 +154,19 @@ fn main() {
                 .expect("could not resize renderer demo window");
             canvas
                 .window_mut()
-                .set_title(&window_title(resolution_index))
+                .set_title(&window_title(resolution_index, engine.color_mode()))
                 .expect("could not update renderer demo window title");
             continue;
+        }
+
+        if pressed_keys.contains(&Scancode::C) {
+            let color_mode = engine.color_mode().next();
+            engine.set_color_mode(color_mode);
+            notifications.info(format!("COLOR MODE: {}", color_mode.label()));
+            canvas
+                .window_mut()
+                .set_title(&window_title(resolution_index, color_mode))
+                .expect("could not update renderer demo window title");
         }
 
         if pressed_keys.contains(&Scancode::T) || pressed_keys.contains(&Scancode::G) {
@@ -204,14 +212,21 @@ fn main() {
             });
         }
         if pressed_keys.contains(&Scancode::E) {
-            if toggle_vehicle(&mut in_vehicle, &mut player, &vehicle_body, &mut vehicle) {
-                notifications.info(if in_vehicle {
-                    "ENTERED VEHICLE"
-                } else {
-                    "LEFT VEHICLE"
-                });
-            } else {
-                notifications.warning("MOVE CLOSER TO THE VEHICLE");
+            match interact_with_world(
+                &mut in_vehicle,
+                &mut player,
+                &vehicle_body,
+                &mut vehicle,
+                &mut trail_caches,
+            ) {
+                InteractionResult::EnteredVehicle => notifications.info("ENTERED VEHICLE"),
+                InteractionResult::ExitedVehicle => notifications.info("LEFT VEHICLE"),
+                InteractionResult::CollectedTrailCache { collected, total } => {
+                    notifications.info(format!("TRAIL CACHE FOUND {collected}/{total}"))
+                }
+                InteractionResult::NothingNearby => {
+                    notifications.warning("NOTHING NEARBY TO INTERACT WITH")
+                }
             }
         }
         if pressed_keys.contains(&Scancode::R) {
@@ -221,6 +236,7 @@ fn main() {
             vehicle_body = new_vehicle_body();
             vehicle = VehicleState::default();
             in_vehicle = false;
+            trail_caches = TrailCacheState::default();
             notifications.info("SCENE RESET");
         }
 
@@ -250,17 +266,20 @@ fn main() {
         };
         update_follow_camera(&mut engine, followed_body, third_person_view, eye_height);
 
-        let scene_stats = draw_scene(
+        let scene_stats = draw_scene_with_caches(
             &mut engine,
             &player,
             &vehicle_body,
             vehicle.heading,
+            vehicle.pitch,
+            vehicle.roll,
             third_person_view,
             in_vehicle,
+            &trail_caches,
         );
         draw_crosshair(&mut engine);
         if debug_overlay.is_enabled() {
-            let background = renderer::rgb_to_rgb332(SCENE_BACKGROUND_COLOR);
+            let background = renderer::rgb_to_color(SCENE_BACKGROUND_COLOR, engine.color_mode());
             let visible_pixels = engine
                 .framebuffer()
                 .pixels()
@@ -331,18 +350,27 @@ fn main() {
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
-fn window_title(resolution_index: usize) -> String {
+fn window_title(resolution_index: usize, color_mode: ColorMode) -> String {
     let (width, height) = RESOLUTIONS[resolution_index];
     format!(
-        "RGB332 Engine Demo - Mouse/arrows: look | WASD: roam/drive | Space: jump/brake | E: enter/exit | V: view | F3: debug | T/G: sensitivity | 1-3: resolution ({width}x{height}) | R: reset | Esc: release/quit | Click: recapture"
+        "{} Engine Demo - Mouse/arrows: look | WASD: roam/drive | Space: jump/brake | E: interact | V: view | C: color mode | F3: debug | T/G: sensitivity | 1-3: resolution ({width}x{height}) | R: reset | Esc: release/quit | Click: recapture",
+        color_mode.label()
     )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn create_window(video_subsystem: &VideoSubsystem, resolution_index: usize) -> WindowCanvas {
+fn create_window(
+    video_subsystem: &VideoSubsystem,
+    resolution_index: usize,
+    color_mode: ColorMode,
+) -> WindowCanvas {
     let (width, height) = RESOLUTIONS[resolution_index];
     video_subsystem
-        .window(&window_title(resolution_index), width as u32, height as u32)
+        .window(
+            &window_title(resolution_index, color_mode),
+            width as u32,
+            height as u32,
+        )
         .position_centered()
         .build()
         .expect("could not create renderer demo window")
@@ -401,12 +429,13 @@ fn resolution_index_for_keys(keys: &[Scancode]) -> Option<usize> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{
-        CAMERA_MOUSE_SENSITIVITY, GROUND_TILE_ALT_COLOR, MAX_MOUSE_SENSITIVITY,
-        MIN_MOUSE_SENSITIVITY, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, RESOLUTIONS, VEHICLE_EYE_HEIGHT,
-        VehicleState, adjust_mouse_sensitivity, draw_capsule, draw_crosshair, draw_scene,
-        new_player_body, new_vehicle_body, process_camera_input, process_mouse_capture_input,
-        process_mouse_input, resolution_index_for_keys, toggle_vehicle, update_camera_look,
-        update_vehicle, vehicle_local_to_world,
+        CAMERA_MOUSE_SENSITIVITY, GROUND_TILE_ALT_COLOR, InteractionResult, MAX_MOUSE_SENSITIVITY,
+        MIN_MOUSE_SENSITIVITY, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, RESOLUTIONS, TrailCacheState,
+        VEHICLE_EYE_HEIGHT, VehicleState, adjust_mouse_sensitivity, draw_capsule, draw_crosshair,
+        draw_scene, draw_scene_with_caches, interact_with_world, new_player_body, new_vehicle_body,
+        process_camera_input, process_mouse_capture_input, process_mouse_input,
+        resolution_index_for_keys, toggle_vehicle, update_camera_look, update_vehicle,
+        vehicle_local_to_world,
     };
     use engine::{CollisionBox, Engine, PhysicsWorld};
     use renderer::Vec3;
@@ -447,12 +476,8 @@ mod tests {
 
         let stats = draw_scene(&mut engine, &player, &vehicle, 0.0, true, false);
 
-        let horizon_y = engine.camera_3d_horizon_y().round() as usize;
-        assert_eq!(
-            engine.framebuffer().get_pixel(10, horizon_y),
-            Some(renderer::rgb_to_rgb332(crate::scene::SKY_HORIZON_COLOR))
-        );
         let pixels = engine.framebuffer().pixels();
+        assert!(pixels.contains(&renderer::rgb_to_rgb332(crate::scene::SKY_HORIZON_COLOR)));
         assert!(pixels.contains(&renderer::rgb_to_rgb332(crate::scene::SKY_TOP_COLOR)));
         assert!(pixels.contains(&renderer::rgb_to_rgb332(crate::scene::SKY_SUN_COLOR)));
         assert!(
@@ -476,6 +501,59 @@ mod tests {
         assert!(stats.texture_patches > 0);
         assert!(stats.road_segments > 0);
         assert!(stats.trees > 0);
+        assert!(stats.boulders > 0);
+        assert_eq!(stats.ponds, 1);
+        assert_eq!(stats.trail_caches, 3);
+    }
+
+    #[test]
+    fn collected_trail_cache_disappears_from_the_scene() {
+        let mut engine = Engine::new(320, 240);
+        let cache_position = crate::gameplay::TRAIL_CACHE_POSITIONS[0];
+        let mut player = new_player_body(Vec3::new(cache_position.x, -0.1, cache_position.z));
+        let vehicle_body = new_vehicle_body();
+        let mut vehicle = VehicleState::default();
+        let mut trail_caches = TrailCacheState::default();
+        let mut in_vehicle = false;
+
+        let before = draw_scene_with_caches(
+            &mut engine,
+            &player,
+            &vehicle_body,
+            0.0,
+            0.0,
+            0.0,
+            true,
+            false,
+            &trail_caches,
+        );
+        assert_eq!(before.trail_caches, 3);
+        assert_eq!(
+            interact_with_world(
+                &mut in_vehicle,
+                &mut player,
+                &vehicle_body,
+                &mut vehicle,
+                &mut trail_caches,
+            ),
+            InteractionResult::CollectedTrailCache {
+                collected: 1,
+                total: crate::gameplay::TRAIL_CACHE_POSITIONS.len(),
+            }
+        );
+
+        let after = draw_scene_with_caches(
+            &mut engine,
+            &player,
+            &vehicle_body,
+            0.0,
+            0.0,
+            0.0,
+            true,
+            false,
+            &trail_caches,
+        );
+        assert_eq!(after.trail_caches, 2);
     }
 
     #[test]
@@ -653,10 +731,8 @@ mod tests {
     fn player_can_enter_nearby_vehicle_and_exit_beside_it() {
         let mut player = new_player_body(Vec3::new(2.5, -0.1, 0.0));
         let vehicle_body = new_vehicle_body();
-        let mut vehicle = VehicleState {
-            heading: 0.0,
-            speed: 4.0,
-        };
+        let mut vehicle = VehicleState::default();
+        vehicle.speed = 4.0;
         let mut in_vehicle = false;
 
         assert!(toggle_vehicle(

@@ -104,6 +104,46 @@ impl Model {
         self.draw_internal(engine, center, heading, scale, true, &mut shade);
     }
 
+    pub fn draw_culled_with_ground_normal<F>(
+        &self,
+        engine: &mut Engine,
+        center: Vec3,
+        heading: f32,
+        ground_normal: Vec3,
+        scale: Vec3,
+        mut shade: F,
+    ) where
+        F: FnMut((u32, u32, u32), Vec3, Vec3) -> (u32, u32, u32),
+    {
+        let (right, up, forward) = model_orientation_basis(heading, ground_normal);
+        self.draw_with_basis(engine, center, right, up, forward, scale, true, &mut shade);
+    }
+
+    pub fn draw_culled_with_attitude<F>(
+        &self,
+        engine: &mut Engine,
+        center: Vec3,
+        heading: f32,
+        ground_normal: Option<Vec3>,
+        pitch: f32,
+        roll: f32,
+        scale: Vec3,
+        mut shade: F,
+    ) where
+        F: FnMut((u32, u32, u32), Vec3, Vec3) -> (u32, u32, u32),
+    {
+        let (right, up, forward) = match ground_normal {
+            Some(normal) => {
+                let (right, up, forward) = model_orientation_basis(heading, normal);
+                let (up, forward) = apply_model_pitch(up, forward, pitch);
+                let (right, up) = apply_model_roll(right, up, roll);
+                (right, up, forward)
+            }
+            None => model_orientation_basis_with_pitch_and_roll(heading, pitch, roll),
+        };
+        self.draw_with_basis(engine, center, right, up, forward, scale, true, &mut shade);
+    }
+
     fn draw_internal<F>(
         &self,
         engine: &mut Engine,
@@ -116,16 +156,35 @@ impl Model {
         F: FnMut((u32, u32, u32), Vec3, Vec3) -> (u32, u32, u32),
     {
         let (sin_heading, cos_heading) = heading.sin_cos();
+        self.draw_with_basis(
+            engine,
+            center,
+            Vec3::new(cos_heading, 0.0, -sin_heading),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(sin_heading, 0.0, cos_heading),
+            scale,
+            cull_backfaces,
+            shade,
+        );
+    }
+
+    fn draw_with_basis<F>(
+        &self,
+        engine: &mut Engine,
+        center: Vec3,
+        right: Vec3,
+        up: Vec3,
+        forward: Vec3,
+        scale: Vec3,
+        cull_backfaces: bool,
+        shade: &mut F,
+    ) where
+        F: FnMut((u32, u32, u32), Vec3, Vec3) -> (u32, u32, u32),
+    {
         let camera_position = engine.camera_3d_position();
         for triangle in &self.triangles {
             let positions = triangle.positions.map(|position| {
-                let x = position.x * scale.x;
-                let z = position.z * scale.z;
-                Vec3::new(
-                    center.x + x * cos_heading + z * sin_heading,
-                    center.y + position.y * scale.y,
-                    center.z - x * sin_heading + z * cos_heading,
-                )
+                transform_model_position(position, center, scale, right, up, forward)
             });
             let [a, b, c] = positions;
             let scaled_normal = Vec3::new(
@@ -145,13 +204,15 @@ impl Model {
                     0.0
                 },
             );
-            let normal = normalized(Vec3::new(
-                scaled_normal.x * cos_heading + scaled_normal.z * sin_heading,
-                scaled_normal.y,
-                -scaled_normal.x * sin_heading + scaled_normal.z * cos_heading,
+            let normal = normalized(add_vectors(
+                add_vectors(
+                    scale_vector(right, scaled_normal.x),
+                    scale_vector(up, scaled_normal.y),
+                ),
+                scale_vector(forward, scaled_normal.z),
             ));
             let point =
-                transform_model_position(triangle.center, center, scale, sin_heading, cos_heading);
+                transform_model_position(triangle.center, center, scale, right, up, forward);
             if cull_backfaces
                 && normal.x * (camera_position.x - point.x)
                     + normal.y * (camera_position.y - point.y)
@@ -356,16 +417,103 @@ fn transform_model_position(
     position: Vec3,
     center: Vec3,
     scale: Vec3,
-    sin_heading: f32,
-    cos_heading: f32,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
 ) -> Vec3 {
-    let x = position.x * scale.x;
-    let z = position.z * scale.z;
-    Vec3::new(
-        center.x + x * cos_heading + z * sin_heading,
-        center.y + position.y * scale.y,
-        center.z - x * sin_heading + z * cos_heading,
+    add_vectors(
+        center,
+        add_vectors(
+            add_vectors(
+                scale_vector(right, position.x * scale.x),
+                scale_vector(up, position.y * scale.y),
+            ),
+            scale_vector(forward, position.z * scale.z),
+        ),
     )
+}
+
+fn model_orientation_basis(heading: f32, ground_normal: Vec3) -> (Vec3, Vec3, Vec3) {
+    let up = normalized(ground_normal);
+    let up = if up == Vec3::default() {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        up
+    };
+    let (sin_heading, cos_heading) = heading.sin_cos();
+    let heading_forward = Vec3::new(sin_heading, 0.0, cos_heading);
+    let projected_forward = subtract(heading_forward, scale_vector(up, dot(heading_forward, up)));
+    let forward = normalized(projected_forward);
+    let forward = if forward == Vec3::default() {
+        let reference = if up.x.abs() < 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        normalized(cross(reference, up))
+    } else {
+        forward
+    };
+    let right = normalized(cross(up, forward));
+    let forward = normalized(cross(right, up));
+    (right, up, forward)
+}
+
+fn model_orientation_basis_with_pitch_and_roll(
+    heading: f32,
+    pitch: f32,
+    roll: f32,
+) -> (Vec3, Vec3, Vec3) {
+    let pitch = if pitch.is_finite() { pitch } else { 0.0 };
+    let (sin_heading, cos_heading) = heading.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    let forward = Vec3::new(sin_heading * cos_pitch, sin_pitch, cos_heading * cos_pitch);
+    let right = Vec3::new(cos_heading, 0.0, -sin_heading);
+    let up = normalized(cross(forward, right));
+    let (right, up) = apply_model_roll(right, up, roll);
+    (right, up, forward)
+}
+
+fn apply_model_roll(right: Vec3, up: Vec3, roll: f32) -> (Vec3, Vec3) {
+    let (sin_roll, cos_roll) = if roll.is_finite() {
+        roll.sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    (
+        add_vectors(scale_vector(right, cos_roll), scale_vector(up, sin_roll)),
+        add_vectors(scale_vector(up, cos_roll), scale_vector(right, -sin_roll)),
+    )
+}
+
+fn apply_model_pitch(up: Vec3, forward: Vec3, pitch: f32) -> (Vec3, Vec3) {
+    let (sin_pitch, cos_pitch) = if pitch.is_finite() {
+        pitch.sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    (
+        add_vectors(
+            scale_vector(up, cos_pitch),
+            scale_vector(forward, -sin_pitch),
+        ),
+        add_vectors(
+            scale_vector(forward, cos_pitch),
+            scale_vector(up, sin_pitch),
+        ),
+    )
+}
+
+fn add_vectors(left: Vec3, right: Vec3) -> Vec3 {
+    Vec3::new(left.x + right.x, left.y + right.y, left.z + right.z)
+}
+
+fn dot(left: Vec3, right: Vec3) -> f32 {
+    left.x * right.x + left.y * right.y + left.z * right.z
+}
+
+fn scale_vector(vector: Vec3, factor: f32) -> Vec3 {
+    Vec3::new(vector.x * factor, vector.y * factor, vector.z * factor)
 }
 
 fn footprint_hull(points: impl IntoIterator<Item = (f32, f32)>) -> Vec<(f32, f32)> {
@@ -550,13 +698,67 @@ fn normalized(vector: Vec3) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssetError, load_obj_from_bytes, load_texture_from_bytes};
+    use super::{
+        AssetError, apply_model_pitch, apply_model_roll, dot, load_obj_from_bytes,
+        load_texture_from_bytes, model_orientation_basis,
+        model_orientation_basis_with_pitch_and_roll, normalized,
+    };
     use engine::{Engine, GeometryStats};
     use renderer::{Vec3, rgb_to_rgb332};
 
     const OBJ_WITH_MATERIAL: &[u8] = b"mtllib model.mtl\nv 0 0 2\nv 1 0 2\nv 1 1 2\nv 0 1 2\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl painted\nf 1/1 2/2 3/3 4/4\n";
     const MTL: &[u8] = b"newmtl painted\nKd 1.0 0.5 0.25\nmap_Kd checker.ppm\n";
     const PPM: &[u8] = b"P3\n2 1\n255\n255 0 0 0 255 0\n";
+
+    #[test]
+    fn model_orientation_basis_aligns_to_ground_and_preserves_heading() {
+        let ground_normal = normalized(Vec3::new(-0.3, 1.0, -0.2));
+        let heading = 0.7;
+        let (right, up, forward) = model_orientation_basis(heading, ground_normal);
+        let heading_forward = Vec3::new(heading.sin(), 0.0, heading.cos());
+
+        assert!(dot(up, ground_normal) > 0.999);
+        assert!(dot(right, up).abs() < 0.001);
+        assert!(dot(forward, up).abs() < 0.001);
+        assert!(dot(right, forward).abs() < 0.001);
+        assert!(dot(forward, heading_forward) > 0.0);
+    }
+
+    #[test]
+    fn model_attitude_basis_applies_pitch_and_roll_without_skew() {
+        let heading = 0.7;
+        let pitch = 0.25;
+        let roll = 0.3;
+        let (right, up, forward) =
+            model_orientation_basis_with_pitch_and_roll(heading, pitch, roll);
+
+        assert!((forward.y - pitch.sin()).abs() < 0.001);
+        assert!(
+            right.y.abs() > 0.1,
+            "roll should tilt the model's right axis"
+        );
+        assert!(dot(right, up).abs() < 0.001);
+        assert!(dot(right, forward).abs() < 0.001);
+        assert!(dot(up, forward).abs() < 0.001);
+    }
+
+    #[test]
+    fn terrain_aligned_model_can_pitch_during_landing_without_skew() {
+        let ground_normal = normalized(Vec3::new(-0.3, 1.0, -0.2));
+        let (right, up, forward) = model_orientation_basis(0.7, ground_normal);
+        let (up, forward) = apply_model_pitch(up, forward, 0.25);
+        let (right, up) = apply_model_roll(right, up, 0.1);
+
+        assert!(dot(right, up).abs() < 0.001);
+        assert!(dot(right, forward).abs() < 0.001);
+        assert!(dot(up, forward).abs() < 0.001);
+        assert!(
+            (dot(forward, ground_normal)
+                - dot(model_orientation_basis(0.7, ground_normal).2, ground_normal))
+            .abs()
+                > 0.05
+        );
+    }
 
     #[test]
     fn imports_obj_faces_materials_and_referenced_texture_resources() {

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>RGB332 Engine Web Demo</title>
+    <title>RGB332 / RGB565 / RGB888 Engine Web Demo</title>
     <style>
       body {
         margin: 0;
@@ -27,8 +27,8 @@
   </head>
   <body>
     <main>
-      <canvas id="screen" aria-label="RGB332 engine game demo"></canvas>
-      <p>Click to capture the mouse. WASD: move/drive · Mouse: look · Space: jump/brake · E: enter/exit · V: view · F3: debug · 1–3: resolution · R: reset · Esc: release mouse</p>
+      <canvas id="screen" aria-label="RGB332, RGB565, or RGB888 engine game demo"></canvas>
+      <p>Click to capture the mouse. WASD: move/drive · Mouse: look · Space: jump/brake · E: interact with cars and trail caches · V: view · C: cycle RGB332/RGB565/RGB888 · F3: debug · 1–3: resolution · R: reset · Esc: release mouse</p>
     </main>
     <script type="module">
       import init from "./pkg/demo.js";

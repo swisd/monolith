@@ -4,6 +4,8 @@ pub mod notifications;
 pub use notifications::{NotificationCenter, NotificationLevel};
 pub mod physics;
 pub use physics::{CollisionBox, PhysicsBody, PhysicsWorld};
+pub mod vehicle;
+pub use vehicle::{VehicleController, VehicleMotion, VehicleTuning};
 pub mod math;
 pub use math::{
     AABB, Basis, Color, Plane, Projection, Quaternion, RID, Rect2, Rect2i, Transform2D,
@@ -17,10 +19,13 @@ pub use containers::{
 };
 pub mod object;
 pub use object::{
-    Control, Node, Node2D, Node3D, NodeType, Object, RefCounted, Resource, SceneTree, Variant,
+    Control, MeshInstance3D, Node, Node2D, Node3D, NodeType, Object, RefCounted, Resource,
+    SceneTree, Variant,
 };
+pub mod rendering;
+pub use rendering::{Mesh, MeshError, StandardMaterial3D};
 
-use renderer::{Camera2D, Camera3D, Framebuffer, Texture, Vec3};
+use renderer::{Camera2D, Camera3D, ColorMode, Framebuffer, Texture, Vec3};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeometryStats {
@@ -72,8 +77,18 @@ impl Engine {
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
+        let color_mode = self.framebuffer.color_mode();
         self.framebuffer = Framebuffer::new(width, height);
+        self.framebuffer.set_color_mode(color_mode);
         self.geometry_stats = GeometryStats::default();
+    }
+
+    pub const fn color_mode(&self) -> ColorMode {
+        self.framebuffer.color_mode()
+    }
+
+    pub fn set_color_mode(&mut self, color_mode: ColorMode) {
+        self.framebuffer.set_color_mode(color_mode);
     }
 
     pub fn camera_position(&self) -> (i32, i32) {
@@ -123,6 +138,31 @@ impl Engine {
     pub fn clear(&mut self, rgb: (u32, u32, u32)) {
         self.framebuffer.clear(rgb);
         self.geometry_stats = GeometryStats::default();
+    }
+
+    pub fn render_scene(&mut self, clear_color: (u32, u32, u32)) {
+        self.clear(clear_color);
+        let mut renderables = Vec::new();
+        if let Some(root) = self.scene_tree.root() {
+            collect_renderables(root, Transform3D::IDENTITY, &mut renderables);
+        }
+
+        for (mesh, transform, material) in renderables {
+            let color = material.rgb();
+            for triangle in mesh.indices().chunks_exact(3) {
+                let a = transform.transform_point(mesh.vertices()[triangle[0] as usize]);
+                let b = transform.transform_point(mesh.vertices()[triangle[1] as usize]);
+                let c = transform.transform_point(mesh.vertices()[triangle[2] as usize]);
+                let a = Vec3::new(a.x, a.y, a.z);
+                let b = Vec3::new(b.x, b.y, b.z);
+                let c = Vec3::new(c.x, c.y, c.z);
+                if material.backface_culling() {
+                    self.draw_filled_triangle_3d_culled(a, b, c, color);
+                } else {
+                    self.draw_filled_triangle_3d(a, b, c, color);
+                }
+            }
+        }
     }
 
     pub fn fill_screen_row(&mut self, y: usize, rgb: (u32, u32, u32)) {
@@ -353,10 +393,54 @@ impl Engine {
     }
 }
 
+fn collect_renderables<'a>(
+    node: &'a Node,
+    parent_transform: Transform3D,
+    renderables: &mut Vec<(&'a Mesh, Transform3D, StandardMaterial3D)>,
+) {
+    let transform = node
+        .transform_3d()
+        .map(|local| compose_transforms(parent_transform, local))
+        .unwrap_or(parent_transform);
+    if let Some((mesh, material)) = node.mesh_instance() {
+        renderables.push((mesh, transform, material));
+    }
+    for child in node.children() {
+        collect_renderables(child, transform, renderables);
+    }
+}
+
+fn compose_transforms(parent: Transform3D, local: Transform3D) -> Transform3D {
+    Transform3D::new(
+        Basis::new(
+            parent.basis.transform(local.basis.x_axis),
+            parent.basis.transform(local.basis.y_axis),
+            parent.basis.transform(local.basis.z_axis),
+        ),
+        parent.transform_point(local.origin),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CollisionBox, Engine, GeometryStats, PhysicsBody, PhysicsWorld};
+    use renderer::ColorMode;
     use renderer::{Texture, Vec3, rgb_to_rgb332};
+
+    #[test]
+    fn engine_color_mode_survives_framebuffer_resize() {
+        let mut engine = Engine::new(4, 4);
+        engine.set_color_mode(ColorMode::Rgb565);
+
+        engine.resize(8, 6);
+
+        assert_eq!(engine.color_mode(), ColorMode::Rgb565);
+        engine.draw_square((0, 0), 1, (123, 177, 231));
+        assert_eq!(
+            engine.framebuffer().get_pixel(0, 0).unwrap().to_rgb888(),
+            (123, 178, 230)
+        );
+    }
 
     #[test]
     fn camera_transforms_world_space_draws() {

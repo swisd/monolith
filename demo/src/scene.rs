@@ -3,12 +3,16 @@ use renderer::Vec3;
 use std::sync::OnceLock;
 
 use crate::assets::Model;
-use crate::gameplay::{GROUND_HEIGHT, PLAYER_HALF_HEIGHT, PLAYER_RADIUS};
+use crate::gameplay::{
+    GROUND_HEIGHT, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, TERRAIN_BOULDERS, TRAIL_CACHE_POSITIONS,
+    TrailCacheState, terrain_height_at,
+};
 
 pub(crate) const SCENE_BACKGROUND_COLOR: (u32, u32, u32) = (12, 16, 28);
 const GROUND_COLOR: (u32, u32, u32) = (48, 96, 56);
 pub(crate) const GROUND_TILE_ALT_COLOR: (u32, u32, u32) = (40, 80, 48);
 const GROUND_TILE_SIZE: f32 = 8.0;
+const GROUND_TILE_SUBDIVISIONS: usize = 2;
 const GROUND_RENDER_DISTANCE: f32 = 56.0;
 const GROUND_TEXTURE_DISTANCE: f32 = 24.0;
 const TREE_SPACING: f32 = 24.0;
@@ -26,6 +30,7 @@ const SUNLIGHT_COLOR: (u32, u32, u32) = (255, 255, 255);
 const SKY_AMBIENT_COLOR: (u32, u32, u32) = (164, 196, 255);
 const GROUND_AMBIENT_COLOR: (u32, u32, u32) = (164, 132, 100);
 const SHADOW_COLOR: (u32, u32, u32) = (0, 0, 0);
+#[cfg(test)]
 const SHADOW_SURFACE_HEIGHT: f32 = GROUND_HEIGHT + 0.045;
 const AMBIENT_LIGHT: f32 = 0.14;
 const HEMISPHERE_LIGHT_STRENGTH: f32 = 0.25;
@@ -125,6 +130,9 @@ pub(crate) struct SceneStats {
     pub(crate) texture_patches: usize,
     pub(crate) road_segments: usize,
     pub(crate) trees: usize,
+    pub(crate) boulders: usize,
+    pub(crate) ponds: usize,
+    pub(crate) trail_caches: usize,
 }
 
 pub(crate) fn draw_crosshair(engine: &mut Engine) {
@@ -140,6 +148,7 @@ pub(crate) fn draw_crosshair(engine: &mut Engine) {
     engine.draw_square((center_x, center_y), 1, (80, 255, 160));
 }
 
+#[cfg(test)]
 pub(crate) fn draw_scene(
     engine: &mut Engine,
     player: &PhysicsBody,
@@ -147,6 +156,30 @@ pub(crate) fn draw_scene(
     vehicle_heading: f32,
     third_person_view: bool,
     in_vehicle: bool,
+) -> SceneStats {
+    draw_scene_with_caches(
+        engine,
+        player,
+        vehicle,
+        vehicle_heading,
+        0.0,
+        0.0,
+        third_person_view,
+        in_vehicle,
+        &TrailCacheState::default(),
+    )
+}
+
+pub(crate) fn draw_scene_with_caches(
+    engine: &mut Engine,
+    player: &PhysicsBody,
+    vehicle: &PhysicsBody,
+    vehicle_heading: f32,
+    vehicle_pitch: f32,
+    vehicle_roll: f32,
+    third_person_view: bool,
+    in_vehicle: bool,
+    trail_caches: &TrailCacheState,
 ) -> SceneStats {
     engine.clear(SCENE_BACKGROUND_COLOR);
     draw_sky(engine);
@@ -156,7 +189,13 @@ pub(crate) fn draw_scene(
     let showcase_center = Vec3::new(0.0, 0.0, 4.0);
     let showcase = showcase_model();
     let car_model = race_car_model().ok();
-    let car_center = Vec3::new(vehicle.position().x, GROUND_HEIGHT, vehicle.position().z);
+    let vehicle_position = vehicle.position();
+    let terrain_height = terrain_height_at(vehicle_position.x, vehicle_position.z);
+    let car_center = Vec3::new(
+        vehicle_position.x,
+        vehicle_position.y - vehicle.half_extents().y,
+        vehicle_position.z,
+    );
     let mut shadow_casters = [
         model_shadow_caster(showcase, showcase_center, 0.0, Vec3::new(1.0, 1.0, 1.0)),
         car_model
@@ -197,19 +236,34 @@ pub(crate) fn draw_scene(
             Vec3::new(0.9, 1.15, 0.9),
         );
     } else {
-        draw_vehicle_shadow(engine, vehicle.position(), vehicle_heading);
+        draw_vehicle_shadow(
+            engine,
+            vehicle_position,
+            vehicle_heading,
+            (car_center.y - terrain_height).max(0.0),
+        );
     }
     if !in_vehicle {
         draw_player_shadow(engine, player.position());
     }
     draw_trees(engine, &mut stats);
+    draw_terrain_features(engine, &mut stats);
+    draw_trail_caches(engine, trail_caches, &mut stats);
 
     let camera_position = engine.camera_3d_position();
     showcase.draw_culled(engine, showcase_center, 0.0, 1.0, |color, normal, point| {
         light_color_with_view_and_shadowing(color, normal, point, shadow_casters, camera_position)
     });
 
-    draw_race_car(engine, vehicle.position(), vehicle_heading, shadow_casters);
+    draw_race_car_with_attitude(
+        engine,
+        car_center,
+        vehicle_position,
+        vehicle_heading,
+        vehicle_pitch,
+        vehicle_roll,
+        shadow_casters,
+    );
     if third_person_view && !in_vehicle {
         let player_heading = engine.camera_3d_rotation().y;
         draw_capsule(engine, player.position(), player_heading, shadow_casters);
@@ -285,24 +339,56 @@ pub(crate) fn race_car_model_error() -> Option<&'static crate::assets::AssetErro
     race_car_model().err()
 }
 
+#[cfg(test)]
 fn draw_race_car(
     engine: &mut Engine,
     position: Vec3,
+    body_center: Vec3,
     heading: f32,
+    shadow_casters: &[ShadowCaster],
+) {
+    draw_race_car_with_attitude(
+        engine,
+        position,
+        body_center,
+        heading,
+        0.0,
+        0.0,
+        shadow_casters,
+    );
+}
+
+fn draw_race_car_with_attitude(
+    engine: &mut Engine,
+    position: Vec3,
+    body_center: Vec3,
+    heading: f32,
+    pitch: f32,
+    roll: f32,
     shadow_casters: &[ShadowCaster],
 ) {
     let model = match race_car_model() {
         Ok(model) => model,
         Err(_) => {
-            draw_vehicle(engine, position, heading, shadow_casters);
+            draw_vehicle(engine, body_center, heading, shadow_casters);
             return;
         }
     };
     let camera_position = engine.camera_3d_position();
-    model.draw_culled_with_scale(
+    let ground_height = terrain_height_at(position.x, position.z);
+    let airborne = position.y - ground_height > 0.02;
+    let ground_normal = if airborne {
+        None
+    } else {
+        Some(terrain_normal_at(position.x, position.z))
+    };
+    model.draw_culled_with_attitude(
         engine,
-        Vec3::new(position.x, GROUND_HEIGHT, position.z),
+        position,
         heading,
+        ground_normal,
+        pitch,
+        roll,
         Vec3::new(0.9, 1.15, 0.9),
         |color, normal, point| {
             light_color_with_view_and_shadowing(
@@ -709,7 +795,8 @@ fn outward_normal(a: Vec3, b: Vec3, c: Vec3, center: Vec3) -> Vec3 {
 }
 
 fn draw_model_shadow(engine: &mut Engine, model: &Model, center: Vec3, heading: f32, scale: Vec3) {
-    let height = (center.y + model.maximum_y() * scale.y - GROUND_HEIGHT).max(0.0);
+    let height =
+        (center.y + model.maximum_y() * scale.y - terrain_height_at(center.x, center.z)).max(0.0);
     let outline =
         projected_shadow_footprint(model.shadow_footprint(), center, heading, scale, height);
     draw_profile_shadow(engine, &outline);
@@ -736,16 +823,22 @@ fn model_shadow_caster(model: &Model, center: Vec3, heading: f32, scale: Vec3) -
     ShadowCaster::from_bounds(minimum, maximum)
 }
 
-fn draw_vehicle_shadow(engine: &mut Engine, position: Vec3, heading: f32) {
+fn draw_vehicle_shadow(engine: &mut Engine, position: Vec3, heading: f32, airborne_height: f32) {
     let footprint = [(-0.9, -1.35), (0.9, -1.35), (0.9, 1.35), (-0.9, 1.35)];
-    let outline =
-        projected_shadow_footprint(&footprint, position, heading, Vec3::new(1.0, 1.0, 1.0), 0.9);
+    let outline = projected_shadow_footprint(
+        &footprint,
+        position,
+        heading,
+        Vec3::new(1.0, 1.0, 1.0),
+        0.9 + airborne_height,
+    );
     draw_profile_shadow(engine, &outline);
 }
 
 fn draw_player_shadow(engine: &mut Engine, position: Vec3) {
     let outline = player_shadow_outline(position);
-    let foot_height = (position.y - PLAYER_HALF_HEIGHT - GROUND_HEIGHT).max(0.0);
+    let foot_height =
+        (position.y - PLAYER_HALF_HEIGHT - terrain_height_at(position.x, position.z)).max(0.0);
     draw_profile_shadow_with_opacity(engine, &outline, player_shadow_opacity(foot_height));
 }
 
@@ -799,11 +892,13 @@ fn projected_shadow_vertices(vertices: &[Vec3]) -> Vec<Vec3> {
     let projected = vertices
         .iter()
         .map(|vertex| {
-            let height = (vertex.y - GROUND_HEIGHT).max(0.0);
+            let height = (vertex.y - terrain_height_at(vertex.x, vertex.z)).max(0.0);
+            let shadow_x = vertex.x + shadow_per_height_x * height;
+            let shadow_z = vertex.z + shadow_per_height_z * height;
             Vec3::new(
-                vertex.x + shadow_per_height_x * height,
-                SHADOW_SURFACE_HEIGHT,
-                vertex.z + shadow_per_height_z * height,
+                shadow_x,
+                terrain_height_at(shadow_x, shadow_z) + 0.045,
+                shadow_z,
             )
         })
         .collect();
@@ -830,11 +925,17 @@ fn projected_shadow_footprint(
         let z = local_z * scale.z;
         let world_x = center.x + x * cos_heading + z * sin_heading;
         let world_z = center.z - x * sin_heading + z * cos_heading;
-        points.push(Vec3::new(world_x, SHADOW_SURFACE_HEIGHT, world_z));
         points.push(Vec3::new(
-            world_x + shadow_offset_x,
-            SHADOW_SURFACE_HEIGHT,
-            world_z + shadow_offset_z,
+            world_x,
+            terrain_height_at(world_x, world_z) + 0.045,
+            world_z,
+        ));
+        let shadow_x = world_x + shadow_offset_x;
+        let shadow_z = world_z + shadow_offset_z;
+        points.push(Vec3::new(
+            shadow_x,
+            terrain_height_at(shadow_x, shadow_z) + 0.045,
+            shadow_z,
         ));
     }
     convex_shadow_hull(points)
@@ -905,10 +1006,12 @@ fn draw_profile_shadow_layers_with_opacity(
         return;
     }
 
+    let center_x = outline.iter().map(|point| point.x).sum::<f32>() / outline.len() as f32;
+    let center_z = outline.iter().map(|point| point.z).sum::<f32>() / outline.len() as f32;
     let center = Vec3::new(
-        outline.iter().map(|point| point.x).sum::<f32>() / outline.len() as f32,
-        SHADOW_SURFACE_HEIGHT,
-        outline.iter().map(|point| point.z).sum::<f32>() / outline.len() as f32,
+        center_x,
+        terrain_height_at(center_x, center_z) + 0.045,
+        center_z,
     );
     for (scale, opacity) in layers {
         let points = outline
@@ -916,7 +1019,10 @@ fn draw_profile_shadow_layers_with_opacity(
             .map(|point| {
                 Vec3::new(
                     center.x + (point.x - center.x) * *scale,
-                    SHADOW_SURFACE_HEIGHT,
+                    terrain_height_at(
+                        center.x + (point.x - center.x) * *scale,
+                        center.z + (point.z - center.z) * *scale,
+                    ) + 0.045,
                     center.z + (point.z - center.z) * *scale,
                 )
             })
@@ -1096,9 +1202,175 @@ fn draw_trees(engine: &mut Engine, stats: &mut SceneStats) {
                 continue;
             }
 
-            draw_tree(engine, Vec3::new(x, GROUND_HEIGHT, z), seed);
+            draw_tree(engine, Vec3::new(x, terrain_height_at(x, z), z), seed);
             stats.trees += 1;
         }
+    }
+}
+
+fn draw_terrain_features(engine: &mut Engine, stats: &mut SceneStats) {
+    const RENDER_DISTANCE: f32 = 48.0;
+    const ROCK_COLORS: [(u32, u32, u32); 4] = [
+        (112, 111, 101),
+        (126, 118, 101),
+        (101, 111, 108),
+        (121, 112, 96),
+    ];
+    let camera = engine.camera_3d_position();
+    let max_distance_squared = RENDER_DISTANCE * RENDER_DISTANCE;
+    for (index, (position, half_extents)) in TERRAIN_BOULDERS.iter().copied().enumerate() {
+        let distance_x = camera.x - position.x;
+        let distance_z = camera.z - position.z;
+        if distance_x * distance_x + distance_z * distance_z > max_distance_squared {
+            continue;
+        }
+
+        let ground_height = terrain_height_at(position.x, position.z);
+        let center = Vec3::new(position.x, ground_height + half_extents.y, position.z);
+        draw_box_3d(
+            engine,
+            center,
+            half_extents,
+            index as f32 * 0.31,
+            ROCK_COLORS[index],
+        );
+        draw_box_3d(
+            engine,
+            Vec3::new(
+                center.x + half_extents.x * 0.25,
+                center.y + half_extents.y * 0.48,
+                center.z - half_extents.z * 0.12,
+            ),
+            Vec3::new(
+                half_extents.x * 0.56,
+                half_extents.y * 0.52,
+                half_extents.z * 0.61,
+            ),
+            index as f32 * 0.31 - 0.2,
+            ROCK_COLORS[index],
+        );
+        stats.boulders += 1;
+    }
+
+    if draw_pond(engine) {
+        stats.ponds = 1;
+    }
+}
+
+fn draw_pond(engine: &mut Engine) -> bool {
+    const SEGMENTS: usize = 12;
+    const RENDER_DISTANCE: f32 = 48.0;
+    let center = Vec3::new(-14.0, GROUND_HEIGHT, 10.0);
+    let camera = engine.camera_3d_position();
+    let distance_x = camera.x - center.x;
+    let distance_z = camera.z - center.z;
+    if distance_x * distance_x + distance_z * distance_z > RENDER_DISTANCE * RENDER_DISTANCE {
+        return false;
+    }
+
+    let shoreline: [Vec3; SEGMENTS] = std::array::from_fn(|segment| {
+        let angle = segment as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+        Vec3::new(
+            center.x + angle.cos() * 3.5,
+            GROUND_HEIGHT + 0.018,
+            center.z + angle.sin() * 2.45,
+        )
+    });
+    let waterline: [Vec3; SEGMENTS] = std::array::from_fn(|segment| {
+        let angle = segment as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+        Vec3::new(
+            center.x + angle.cos() * 2.92,
+            GROUND_HEIGHT + 0.026,
+            center.z + angle.sin() * 1.94,
+        )
+    });
+    let water_center = Vec3::new(center.x, GROUND_HEIGHT + 0.027, center.z);
+    for segment in 0..SEGMENTS {
+        let next = (segment + 1) % SEGMENTS;
+        engine.draw_filled_quad_3d(
+            shoreline[segment],
+            shoreline[next],
+            waterline[next],
+            waterline[segment],
+            light_color((127, 112, 74), Vec3::new(0.0, 1.0, 0.0)),
+        );
+        engine.draw_filled_triangle_3d(
+            water_center,
+            waterline[segment],
+            waterline[next],
+            light_color((39, 133, 164), Vec3::new(0.0, 1.0, 0.0)),
+        );
+    }
+
+    for ripple in 0..3 {
+        let z = center.z - 0.75 + ripple as f32 * 0.72;
+        let half_width = 0.38 + ripple as f32 * 0.11;
+        engine.draw_filled_quad_3d(
+            Vec3::new(center.x - half_width, GROUND_HEIGHT + 0.032, z),
+            Vec3::new(
+                center.x - half_width * 0.65,
+                GROUND_HEIGHT + 0.032,
+                z + 0.08,
+            ),
+            Vec3::new(center.x + half_width, GROUND_HEIGHT + 0.032, z + 0.08),
+            Vec3::new(center.x + half_width * 0.65, GROUND_HEIGHT + 0.032, z),
+            (112, 199, 208),
+        );
+    }
+    true
+}
+
+fn draw_trail_caches(engine: &mut Engine, caches: &TrailCacheState, stats: &mut SceneStats) {
+    const RENDER_DISTANCE: f32 = 40.0;
+    let camera = engine.camera_3d_position();
+    let max_distance_squared = RENDER_DISTANCE * RENDER_DISTANCE;
+    for (index, position) in TRAIL_CACHE_POSITIONS.iter().copied().enumerate() {
+        if caches.is_collected(index) {
+            continue;
+        }
+        let distance_x = camera.x - position.x;
+        let distance_z = camera.z - position.z;
+        if distance_x * distance_x + distance_z * distance_z > max_distance_squared {
+            continue;
+        }
+        draw_trail_cache(engine, position, index);
+        stats.trail_caches += 1;
+    }
+}
+
+fn draw_trail_cache(engine: &mut Engine, position: Vec3, index: usize) {
+    const GEM_COLORS: [(u32, u32, u32); 4] = [
+        (95, 231, 224),
+        (75, 182, 239),
+        (127, 170, 255),
+        (104, 221, 193),
+    ];
+    let base_y = position.y + 0.13;
+    draw_box_3d(
+        engine,
+        Vec3::new(position.x, position.y + 0.07, position.z),
+        Vec3::new(0.27, 0.07, 0.27),
+        0.0,
+        (51, 74, 77),
+    );
+    let top = Vec3::new(position.x, position.y + 0.86, position.z);
+    let bottom = Vec3::new(position.x, base_y, position.z);
+    let ring = [
+        Vec3::new(position.x, position.y + 0.3, position.z - 0.22),
+        Vec3::new(position.x + 0.22, position.y + 0.3, position.z),
+        Vec3::new(position.x, position.y + 0.3, position.z + 0.22),
+        Vec3::new(position.x - 0.22, position.y + 0.3, position.z),
+    ];
+    let color = GEM_COLORS[index % GEM_COLORS.len()];
+    for segment in 0..ring.len() {
+        let next = (segment + 1) % ring.len();
+        engine.draw_filled_triangle_3d(top, ring[segment], ring[next], color);
+        engine.draw_filled_triangle_3d(
+            bottom,
+            ring[next],
+            ring[segment],
+            (color.0 / 2, color.1 / 2, color.2 / 2),
+        );
     }
 }
 
@@ -1936,17 +2208,34 @@ fn draw_ground(engine: &mut Engine) -> SceneStats {
             } else {
                 GROUND_TILE_ALT_COLOR
             };
-            let near_left = Vec3::new(left, GROUND_HEIGHT, near);
-            let near_right = Vec3::new(right, GROUND_HEIGHT, near);
-            let far_left = Vec3::new(left, GROUND_HEIGHT, far);
-            let far_right = Vec3::new(right, GROUND_HEIGHT, far);
-            engine.draw_filled_quad_3d(
-                near_left,
-                far_left,
-                far_right,
-                near_right,
-                light_color(color, Vec3::new(0.0, 1.0, 0.0)),
-            );
+            for subdivision_x in 0..GROUND_TILE_SUBDIVISIONS {
+                let cell_left =
+                    left + (right - left) * subdivision_x as f32 / GROUND_TILE_SUBDIVISIONS as f32;
+                let cell_right = left
+                    + (right - left) * (subdivision_x + 1) as f32 / GROUND_TILE_SUBDIVISIONS as f32;
+                for subdivision_z in 0..GROUND_TILE_SUBDIVISIONS {
+                    let cell_near = near
+                        + (far - near) * subdivision_z as f32 / GROUND_TILE_SUBDIVISIONS as f32;
+                    let cell_far = near
+                        + (far - near) * (subdivision_z + 1) as f32
+                            / GROUND_TILE_SUBDIVISIONS as f32;
+                    let near_left = terrain_point(cell_left, cell_near);
+                    let near_right = terrain_point(cell_right, cell_near);
+                    let far_left = terrain_point(cell_left, cell_far);
+                    let far_right = terrain_point(cell_right, cell_far);
+                    let normal = terrain_normal_at(
+                        (cell_left + cell_right) * 0.5,
+                        (cell_near + cell_far) * 0.5,
+                    );
+                    engine.draw_filled_quad_3d(
+                        near_left,
+                        far_left,
+                        far_right,
+                        near_right,
+                        light_color(color, normal),
+                    );
+                }
+            }
             stats.ground_tiles += 1;
 
             if distance_x * distance_x + distance_z * distance_z
@@ -1958,6 +2247,22 @@ fn draw_ground(engine: &mut Engine) -> SceneStats {
     }
 
     stats
+}
+
+fn terrain_point(x: f32, z: f32) -> Vec3 {
+    Vec3::new(x, terrain_height_at(x, z), z)
+}
+
+fn terrain_normal_at(x: f32, z: f32) -> Vec3 {
+    const SAMPLE_DISTANCE: f32 = 0.25;
+    let slope_x = (terrain_height_at(x + SAMPLE_DISTANCE, z)
+        - terrain_height_at(x - SAMPLE_DISTANCE, z))
+        / (2.0 * SAMPLE_DISTANCE);
+    let slope_z = (terrain_height_at(x, z + SAMPLE_DISTANCE)
+        - terrain_height_at(x, z - SAMPLE_DISTANCE))
+        / (2.0 * SAMPLE_DISTANCE);
+    let length = (slope_x * slope_x + 1.0 + slope_z * slope_z).sqrt();
+    Vec3::new(-slope_x / length, 1.0 / length, -slope_z / length)
 }
 
 fn draw_ground_texture(engine: &mut Engine, tile_x: i32, tile_z: i32, stats: &mut SceneStats) {
@@ -1986,15 +2291,13 @@ fn draw_ground_texture(engine: &mut Engine, tile_x: i32, tile_z: i32, stats: &mu
         let along = (cos * half_length, sin * half_length);
         let across = (-sin * half_width, cos * half_width);
         let point = |along_scale: f32, across_scale: f32| {
-            Vec3::new(
-                center_x + along.0 * along_scale + across.0 * across_scale,
-                GROUND_HEIGHT + 0.01,
-                center_z + along.1 * along_scale + across.1 * across_scale,
-            )
+            let x = center_x + along.0 * along_scale + across.0 * across_scale;
+            let z = center_z + along.1 * along_scale + across.1 * across_scale;
+            Vec3::new(x, terrain_height_at(x, z) + 0.01, z)
         };
         let color = light_color(
             PATCH_COLORS[(seed as usize >> 24) % PATCH_COLORS.len()],
-            Vec3::new(0.0, 1.0, 0.0),
+            terrain_normal_at(center_x, center_z),
         );
         engine.draw_filled_quad_3d(
             point(-1.0, -0.75),
@@ -2450,7 +2753,13 @@ mod tests {
         let cube_front_color = light_color((255, 80, 80), Vec3::new(0.0, 0.0, -1.0));
 
         engine.clear((0, 0, 0));
-        draw_race_car(&mut engine, vehicle_position, 0.0, &[]);
+        draw_race_car(
+            &mut engine,
+            Vec3::new(0.0, -1.0, 7.0),
+            vehicle_position,
+            0.0,
+            &[],
+        );
         let car_pixel = engine.framebuffer().get_pixel(160, 128);
         assert_ne!(
             car_pixel,
@@ -2466,7 +2775,13 @@ mod tests {
             0.0,
             (255, 80, 80),
         );
-        draw_race_car(&mut engine, vehicle_position, 0.0, &[]);
+        draw_race_car(
+            &mut engine,
+            Vec3::new(0.0, -1.0, 7.0),
+            vehicle_position,
+            0.0,
+            &[],
+        );
 
         assert_eq!(
             engine.framebuffer().get_pixel(160, 128),
@@ -2478,12 +2793,43 @@ mod tests {
     #[test]
     fn vehicle_model_has_detail_beyond_the_body_blocks_and_wheels() {
         let mut engine = Engine::new(320, 240);
-        draw_race_car(&mut engine, Vec3::new(0.0, -0.35, 7.0), 0.0, &[]);
+        draw_race_car(
+            &mut engine,
+            Vec3::new(0.0, -1.0, 7.0),
+            Vec3::new(0.0, -0.35, 7.0),
+            0.0,
+            &[],
+        );
 
         assert!(
             engine.geometry_stats().triangles > 5_000,
             "the imported car mesh should render its textured triangles"
         );
+    }
+
+    #[test]
+    fn airborne_vehicle_model_is_rendered_above_the_ground() {
+        let mut engine = Engine::new(320, 240);
+        let body_center = Vec3::new(0.0, -0.35, 7.0);
+        draw_race_car(
+            &mut engine,
+            Vec3::new(0.0, -1.0, 7.0),
+            body_center,
+            0.0,
+            &[],
+        );
+        let grounded_pixels = engine.framebuffer().pixels().to_vec();
+
+        engine.clear((0, 0, 0));
+        draw_race_car(
+            &mut engine,
+            Vec3::new(0.0, 0.0, 7.0),
+            Vec3::new(0.0, 0.65, 7.0),
+            0.0,
+            &[],
+        );
+
+        assert_ne!(engine.framebuffer().pixels(), grounded_pixels);
     }
 
     #[test]
